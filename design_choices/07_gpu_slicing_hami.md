@@ -54,6 +54,10 @@ All 32 errors in the autoscale run came at the same moment, 30 seconds after the
 
 The two HAMi panels came up empty. HAMi 2.10 renamed all its metrics to start with hami, and my panels used the old names. Prometheus had been collecting the new ones all along, so I fixed the queries, reloaded Grafana on the cluster, and the whole hour of data showed up. Nothing was lost, and the repo has the fixed dashboard.
 
+## 13. The November rerun with a grace period
+
+I came back to the 32 dropped streams with two changes to the vLLM pods. A preStop hook waits 15 seconds before the pod is told to stop, because Kubernetes takes the pod out of the Service at the same moment it sends the stop signal, and NGINX only notices at its next DNS lookup. Then a 180 second grace period lets vLLM finish what it's streaming, which covers the gateway's 120 second cap on an answer. I reran the whole phase on a second machine with the same load. Scaling in cut zero streams. The rerun also showed something I hadn't planned to measure: the second pod took 278 seconds to become ready on that host, twice the first host's 139, so the cold start I plan around should be the slow host's, not the fast one's. The sharing results held on the second host too.
+
 ## What I'd recommend for this hardware
 
-Put small models on a shared GPU with HAMi memory limits, and keep a large model on a whole GPU when it's taking real traffic. Skip compute limits unless a neighbour is actively misbehaving. Autoscale on requests inside vLLM, plan for about two and a half minutes of cold start per new pod, and give vLLM pods a shutdown grace period longer than the longest answer.
+Put small models on a shared GPU with HAMi memory limits, and keep a large model on a whole GPU when it's taking real traffic. Skip compute limits unless a neighbour is actively misbehaving. Autoscale on requests inside vLLM, plan for two and a half to five minutes of cold start per new pod depending on the host, and give vLLM pods a preStop wait and a shutdown grace period longer than the longest answer.
