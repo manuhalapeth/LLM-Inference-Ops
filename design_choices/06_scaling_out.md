@@ -24,7 +24,7 @@ The Phase 4 traffic sends independent requests, and with independent requests it
 
 ## 6. Least connections as the default balancer
 
-Round robin hands out requests evenly by count. But requests differ a lot in length, so once one server falls slightly behind, it keeps getting its full share and piles up. Near capacity, round robin had one server running about 190 requests and the other about 90, and tail latency hit 12 seconds. Least connections sends each request to whichever server is less busy and kept them even, with tail latency of 1.2 seconds. Sticky routing didn't help either: with only two servers, round robin already sends a user back to the same server half the time, and the imbalance cost far more than the cache saved.
+Round robin hands out requests evenly by count. But requests differ a lot in length, so once one server falls slightly behind, it keeps getting its full share and piles up. Near capacity, round robin had one server running about 190 requests and the other about 90, and tail latency hit 12 seconds. Least connections sends each request to whichever server is less busy and kept them even, with tail latency of 1.2 seconds. I first wrote that sticky routing didn't help either. In Phase 10 I found that the gateway never passes the user id header on to NGINX, so the hash had an empty key and NGINX quietly fell back to round robin. The sticky run was a second round robin run, which is why the two matched almost number for number. So this phase shows least connections beating round robin, and says nothing about sticky routing; Phase 10 explains how I found it.
 
 ## 7. Health checks that don't cause outages
 
