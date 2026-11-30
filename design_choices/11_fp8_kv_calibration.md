@@ -39,3 +39,11 @@ The skip runs and the calibrated checkpoint each lost one eval case, a phishing 
 ## 9. Things that didn't work, and why I kept them in
 
 The per KV head checkpoint never started: vLLM only has per head KV scales in FlashAttention 3, which runs on Hopper, not on this Blackwell card. I also learned that `kv_cache_dtype: auto` doesn't mean BF16 for a checkpoint that carries a KV scheme. vLLM follows the checkpoint and stores FP8, so my first "BF16 control" for the calibrated checkpoint was really FP8 again. I caught it because two configs gave the same 7 out of 500, and I reran it with `bfloat16` spelled out. Both stay in the notebook, because they're the kind of thing that quietly costs someone else a day.
+
+## 10. Measuring what the fix buys
+
+A fix that restores quality is only worth shipping if it keeps the reason I wanted an FP8 cache. So I ran the Phase 5 throughput sweep on three configs with FP8 weights: a BF16 cache (the Phase 5 recommendation), the FP8 cache everywhere (fast and broken), and the FP8 cache with layers 0, 1 and 27 left in BF16. The three layer version holds 590,000 tokens against 342,000, peaks at 10,893 output tokens a second against 8,185, and streams at 23 milliseconds per token instead of 31 at 256 users. That keeps about four fifths of the extra capacity and 86% of the extra throughput that FP8 everywhere gives, at full quality, and takes a quarter off the cost per token. The cache never filled in these sweeps, so the throughput gain comes from each decode step reading half the bytes, not from fitting more requests. The first sweeps ran without Prometheus, because calibration took the whole stack down and only vLLM came back, so I brought it back and ran the three that matter again; the time between tokens matched the first pass within a millisecond, which also told me the numbers are repeatable.
+
+## What I'd recommend for one GPU
+
+FP8 weights and an FP8 KV cache with layers 0, 1 and 27 kept in BF16. It replaces the Phase 5 recommendation for this model. For any other model I'd run the per layer check from the simulation first, because the skip list belongs to the model, not to FP8.
