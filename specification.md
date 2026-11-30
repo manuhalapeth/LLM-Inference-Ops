@@ -885,3 +885,123 @@ Phase 5's cost tables were labelled $1.211/hr (that machine's price) but compute
 | 6 | 2 | 1 h 52 min | ~$2.20 |
 | 7 | 2 | ~1 h 35 min | ~$2.30 |
 | **Total** | | **~9 h 10 min** | **~$10.85** |
+
+The November follow ups added about $30 (estimated, see the end of this file), so the whole project is about $40.
+
+---
+
+## November follow ups (Phases 9, 10, 11 and the Phase 7 rerun)
+
+Run on 2026-11-25 on three machines at once, all on **vLLM v0.34.0** (except the v0.30.0 crash test and the Kubernetes rerun, which kept v0.30.0), each phase with its own rerun baseline. Every Vast.ai machine was the Ubuntu 22.04 KVM VM template (the "PyTorch" template is an unprivileged container with no Docker), checked with `systemd-detect-virt` before starting. Code version: the commits of 2026-11-25 (`97d1ae9` to `e27a9ed`).
+
+| Machine | GPUs | Price | Used for |
+|---|---|---|---|
+| A | 2× RTX 5090, PCIe through the host bridge (PHB), no peer to peer, 122 vCPUs, 396 GB RAM, Canada | $2.683/hr | Phase 9, then k3s and the Phase 7 rerun |
+| B | 1× RTX 5090 | $0.752/hr | Phase 11 |
+| C | 4× RTX 5090, all pairs PHB, no NVLink, 184 vCPUs, 297 GB RAM | $3.952/hr | Phase 10 |
+
+Driver 580.95.05 on all three.
+
+### Time and money (estimated)
+
+Billing for this round wasn't recorded per machine, so these are estimated from the first and last timestamps each machine left in `results/` plus setup and screenshots, at its hourly price.
+
+| Machine | Approximate time | Approximate cost |
+|---|---|---|
+| A (Phase 9 + Phase 7 rerun) | ~3 h 20 min | ~$9 |
+| B (Phase 11) | ~2 h 20 min | ~$2 |
+| C (Phase 10) | ~4 h 40 min | ~$18.50 |
+| **November total** | | **~$30** |
+| **Whole project** | | **~$40** |
+
+## Phase 9: Disaggregated prefill and decode, second attempt
+
+Machine A. Loads: the Phase 4 mix (128 to 1,024 users) and a new interference mode (half long answers, half long documents, 16 to 256 users), 45 s steps. Every server FP8 weights.
+
+### Results: the Phase 6 crash
+
+| | v0.30.0 | v0.34.0 |
+|---|---|---|
+| First request after startup (readiness check) | **crashed twice** (10:28, 11:26 UTC), `assert req_id in self.requests` | fine |
+| 80 normal answers (4 clients, ~1,500 word prompts) | 153 s, survived | 27 s, survived |
+| 80 one token answers | **471 s** (Mooncake's abort timeout is 480 s), survived | 22 s, survived |
+| 80 requests, clients hanging up 50 to 600 ms in | 32 hung up, survived | 43 hung up, survived |
+
+The targeted test didn't trigger the crash, so the exact trigger isn't isolated; v0.34.0 never crashed under any load.
+
+### Results: peak throughput (output tokens/s)
+
+| Setup | Mix | Interference | Errors |
+|---|---|---|---|
+| 2 copies, least connections | **16,552** | **17,926** | 0 |
+| 1P + 1D, Mooncake TCP defaults | 5,527, then nothing from 256 users | 0 | 3,362 / 9,015 (TCP queue overflow, blocks held 480 s) |
+| 1P + 1D, Mooncake tuned | 6,481 (61% less) | 7,800 | 1 / 0 |
+| 1P + 1D, NIXL (UCX over TCP) | 6,268 (62% less) | 9,819 | 0 |
+| 1P + 1D, NIXL, host PID namespace | 6,207 | 8,498 | 1 / 0 |
+
+KV moved at ~0.25 GiB/s over one TCP connection (88.8 GB on one socket during the NIXL run), capping disaggregation at ~25 requests/s against ~75 for two copies. Evals: 21/22 on every setup, identical answers.
+
+## Phase 10: Four GPUs and routing
+
+Machine C. 16 gateway workers, 16 Locust processes. Every server: FP8 weights plus KV events and the render endpoint (`tune_fp8_weights_kv_events`). vLLM router 0.1.17 behind NGINX.
+
+### Results: scaling (Phase 4 mix, NGINX least connections)
+
+| Copies | Peak tok/s | Per GPU | Speedup | Cost per 1M output tokens ($0.988 per GPU hour) |
+|---|---|---|---|---|
+| 1 | 7,949 | 7,949 | 1.00× | $0.035 |
+| 2 | 16,057 | 8,028 | 2.02× | $0.034 |
+| 4 | **31,724** | 7,931 | **3.99×** | $0.035 |
+
+Zero errors to 2,048 users. At the 4 GPU peak the gateway used ~6.5 cores and NGINX ~2.5.
+
+### Results: routing (4 copies, conversations, 512 users)
+
+| Setup | tok/s | TTFT p95 | What it actually did (router counters) |
+|---|---|---|---|
+| NGINX least connections | **12,332** | 0.42 s | load aware |
+| vLLM router, power of two | 11,470 | 0.37 s | load aware |
+| vLLM router, cache aware | 11,861 | 1.61 s | `missing_tokens` on all 22,074 decisions: load fallback |
+| vLLM router, KV aware | 11,324 | 1.02 s | 20,812 lookups, all misses: load only |
+| vLLM router, round robin | 9,684 | 2.50 s | round robin |
+| NGINX round robin | 9,783 | 3.84 s | round robin |
+| NGINX hash on user id | 9,899 | 3.77 s | round robin: the gateway doesn't forward the user id header, empty key |
+| vLLM router, consistent hash | 7,808 | 13.4 s | hashed the unique request id: random |
+
+## Phase 11: FP8 KV cache
+
+Machine B. Quality: 22 case eval set and the first 500 GSM8K problems (greedy, 95% interval). Calibration: llm-compressor 0.15.0, PyTorch 2.11 container.
+
+### Results: quality
+
+| Config | GSM8K | Evals | KV capacity (tokens) |
+|---|---|---|---|
+| BF16 weights, BF16 cache | 92.2% | 21/22 | 227,328 |
+| FP8 weights, BF16 cache | 92.8% | 21/22 | 342,016 |
+| FP8 cache, scale 1.0 (FlashInfer XQA / native / Triton) | 6.2% / 6.6% / 5.4% | 15 to 16/22 | 653,312 |
+| FP8 cache, calibrated per layer scales | 1.4% | 14/22 | 653,312 |
+| FP8 cache, per token and head scales | 1.0% | 11/22 | 661,312 |
+| FP8 cache, per KV head calibrated scales | didn't start (needs FlashAttention 3, Hopper) | | |
+| **FP8 cache, layers 0, 1, 27 in BF16** | **91.4%** | 20/22 (phishing refusal misscored) | **589,824** |
+| FP8 cache, layers 0, 1, 3, 27 in BF16 | 91.8% | 20/22 | 571,392 |
+
+Largest key in any layer: 418 (FP8 maximum 448), no layer clipped. Cause: in layers 0, 1 and 27 some key channels sit at a constant offset up to 344× their variation across tokens, so FP8 rounding error (~2.3% of each value) is up to 12× the signal.
+
+### Results: throughput (FP8 weights in all three)
+
+| KV cache | Peak tok/s | ITL p50 at 256 users | Cost per 1M output tokens ($0.752/hr) | GSM8K |
+|---|---|---|---|---|
+| BF16 | 8,185 | 31.2 ms | $0.026 | 92.8% |
+| **FP8, layers 0, 1, 27 BF16** | **10,893 (+33%)** | **23.2 ms** | **$0.019** | **91.4%** |
+| FP8 everywhere | 11,322 | 22.0 ms | $0.018 | 6.2% |
+
+## Phase 7 rerun: scale down with a grace period
+
+Machine A after Phase 9, same k3s, HAMi, KEDA and vLLM v0.30.0 as October. vLLM pods now have `preStop: sleep 15` and `terminationGracePeriodSeconds: 180`.
+
+| | October | November |
+|---|---|---|
+| Errors in the autoscale run | 32 of 30,250 | **0 of 25,876** |
+| Second pod cold start | 139 s | 278 s (slower host) |
+| Tenant A peak, isolated / shared / shared with core limits | 7,873 / 3,964 / 3,807 | 8,482 / 4,087 / 3,973 |
+| Tenant B TTFT p50, alone / under A | 10 / 22 ms | 19 / 25 ms |
